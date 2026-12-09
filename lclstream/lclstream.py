@@ -2,13 +2,15 @@
 
 import time
 from typing import Annotated, Optional, List, Tuple, Dict, Any
-from collections.abc import Iterator
+from collections.abc import Iterator, Callable
 from pathlib import Path
 import asyncio
 import json
 import sys
 import signal
+import socket
 import logging
+from urllib.parse import urlparse
 
 import stream
 import typer
@@ -24,6 +26,89 @@ from lclstream import __version__
 
 logger = logging.getLogger(__name__)
 app = typer.Typer()
+
+TimingOpt = Annotated[
+    Optional[str],
+    typer.Option(help="Write timing records (JSON lines) to this FILE, '-' for stderr, "
+                      "or tcp://HOST:PORT/RUN to send them to benchmarks/scripts/collector.py."),
+]
+
+def open_timing(target: Optional[str], src: str) -> Callable[..., None]:
+    """ Return emit(ev, **fields), which writes one JSON line per call.
+
+    Does nothing if target is None.  Timestamps are time.time() on this
+    host; the clock offset is measured separately (clockskew.py).
+    If a collector can't be reached, records go to timing.SRC.HOST.jsonl.
+    A failing sink is dropped so it never interrupts the transfer.
+    """
+    if not target:
+        return lambda ev, **kw: None
+    host = socket.gethostname()
+    if target == "-":
+        f: Any = sys.stderr
+    elif target.startswith("tcp://"):
+        u = urlparse(target)
+        try:
+            sock = socket.create_connection((u.hostname, u.port), timeout=5)
+            sock.settimeout(None)
+            f = sock.makefile("w", buffering=1)
+            f.write(json.dumps({"op": "log", "run": u.path.strip("/"),
+                                "src": src, "host": host}) + "\n")
+        except OSError as e:
+            fallback = f"timing.{src}.{host}.jsonl"
+            logger.warning("Timing collector unavailable (%s); writing %s", e, fallback)
+            f = open(fallback, "a")
+    else:
+        f = open(target, "a")
+
+    def emit(ev: str, **kw: Any) -> None:
+        nonlocal f
+        if f is None:
+            return
+        rec = {"ts": time.time(), "host": host, "src": src, "ev": ev, **kw}
+        try:
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+        except OSError:
+            f = None
+    return emit
+
+@stream.stream
+def print_timing(inp: Iterator[Any], emit: Callable[..., None], ev: str,
+                 window: float = 0.1) -> Iterator[Any]:
+    """ Pass messages through, emitting cumulative-count increments.
+
+    One `ev` record ("rx" or "tx") per `window` seconds: bytes and messages
+    seen since the last record.  ts is the arrival time of the last message
+    in the window.  Items are bytes, or ints (sizes, as pusher yields).
+    A "start" record is written when the stream begins and a "stop"
+    record, with its outcome, when it ends.
+    """
+    emit("start")
+    n = nbytes = 0
+    t0 = last = 0.0
+    status = "ok"
+    try:
+        for x in inp:
+            last = time.time()
+            if n == 0:
+                t0 = last
+            n += 1
+            nbytes += x if isinstance(x, int) else len(x)
+            if last - t0 >= window:
+                emit(ev, ts=last, t0=t0, bytes=nbytes, n=n)
+                n = nbytes = 0
+            yield x
+    except GeneratorExit:
+        status = "closed"
+        raise
+    except BaseException as e:
+        status = f"error:{type(e).__name__}"
+        raise
+    finally:
+        if n:
+            emit(ev, ts=last, t0=t0, bytes=nbytes, n=n)
+        emit("stop", status=status)
 
 def readfile(fname: Path) -> bytes:
     return fname.read_bytes()
@@ -50,6 +135,7 @@ def pull(listen: Annotated[
             typer.Option("--quiet", "-q", help="Quiet. Don't output to stderr."),
         ] = False,
         verbose: int = typer.Option(0, "--verbose", "-v", count=True),
+        timing: TimingOpt = None,
     ) -> None:
     """
     Pull data from an open zmq stream, printing as
@@ -76,11 +162,19 @@ def pull(listen: Annotated[
         if ndial is None:
             ndial = 1
 
-    inp = puller(addr, ndial)
+    emit = open_timing(timing, "consumer")
+    inp = puller(addr, ndial) >> print_timing(emit, "rx")
     if not quiet: # add a display?
         inp >>= display_sz
 
-    inp >> write_tar(sys.stdout, names)
+    status = "ok"
+    try:
+        inp >> write_tar(sys.stdout, names)
+    except BaseException as e:
+        status = f"error:{type(e).__name__}"
+        raise
+    finally:
+        emit("exit", status=status)
 
 # TODO tee to a Sink:
 #@stream
@@ -99,6 +193,7 @@ def push(names: Annotated[
             typer.Option("--ndial", "-n", help="Dial-out to address if >0."),
         ] = 0,
         verbose: int = typer.Option(0, "--verbose", "-v", count=True),
+        timing: TimingOpt = None,
     ) -> None:
     """ Push a list of files to an zmq stream.
     Used to replay a data transmission.
@@ -108,12 +203,21 @@ def push(names: Annotated[
     elif verbose != 0:
         logging.basicConfig(stream=sys.stderr, level=logging.DEBUG)
     
+    emit = open_timing(timing, "producer")
     messages = names >> stream.map(readfile) \
                      >> display_sz \
                      >> pusher(addr, ndial) \
+                     >> print_timing(emit, "tx") \
                      >> clock()
     # run the stream
-    final = messages >> stream.last()
+    status = "ok"
+    try:
+        final = messages >> stream.last()
+    except BaseException as e:
+        status = f"error:{type(e).__name__}"
+        raise
+    finally:
+        emit("exit", status=status)
     # {'count': 0, 'size': 0, 'wait': 0, 'time': time.time()}
     if final['wait'] == 0: # prevent divide by zero exception [sic]
         final['wait'] = -1
@@ -171,6 +275,7 @@ def get(config: Annotated[
             typer.Option(help="Authenticate via certified mTLS."),
         ] = False,
         verbose: int = typer.Option(0, "--verbose", "-v", count=True),
+        timing: TimingOpt = None,
     ) -> None:
     """
     Request a data stream from LCLStreamer-API
@@ -237,7 +342,7 @@ def get(config: Annotated[
 
     # stream the response to stdout
     try:
-        pull(dial=url, ndial=16)
+        pull(dial=url, ndial=16, timing=timing)
     except Exception:
         kill_transfer(None, None)
         raise
