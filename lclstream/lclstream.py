@@ -6,6 +6,7 @@ from collections.abc import Iterator, Callable
 from pathlib import Path
 import asyncio
 import json
+import os
 import sys
 import signal
 import socket
@@ -76,15 +77,19 @@ def open_timing(target: Optional[str], src: str) -> Callable[..., None]:
 
 @stream.stream
 def print_timing(inp: Iterator[Any], emit: Callable[..., None], ev: str,
-                 window: float = 0.1) -> Iterator[Any]:
+                 window: Optional[float] = None) -> Iterator[Any]:
     """ Pass messages through, emitting cumulative-count increments.
 
-    One `ev` record ("rx" or "tx") per `window` seconds: bytes and messages
+    One `ev` record ("rx" or "tx") per `window` seconds (default 0.1, or the
+    LCLSTREAM_TIMING_WINDOW environment variable; use ~0.001 for runs that
+    last under a second): bytes and messages
     seen since the last record.  ts is the arrival time of the last message
     in the window.  Items are bytes, or ints (sizes, as pusher yields).
     A "start" record is written when the stream begins and a "stop"
     record, with its outcome, when it ends.
     """
+    if window is None:
+        window = float(os.environ.get("LCLSTREAM_TIMING_WINDOW", "0.1"))
     emit("start")
     n = nbytes = 0
     t0 = last = 0.0
