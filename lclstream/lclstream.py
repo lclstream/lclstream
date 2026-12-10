@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 import stream
 import typer
+import zmq
 import yaml
 from certified import Certified
 import aiohttp
@@ -217,6 +218,8 @@ def push(names: Annotated[
         status = f"error:{type(e).__name__}"
         raise
     finally:
+        # Wait for the lingering socket to hand off queued messages.
+        zmq.Context.instance().term()
         emit("exit", status=status)
     # {'count': 0, 'size': 0, 'wait': 0, 'time': time.time()}
     if final['wait'] == 0: # prevent divide by zero exception [sic]

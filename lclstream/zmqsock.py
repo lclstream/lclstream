@@ -27,7 +27,8 @@ def load_h5(buf: bytes, reader: Callable[[h5py.File],T]) -> Optional[T]:
     return None
 
 @stream.stream
-def pusher(gen: Iterator[bytes], addr: str, ndial: int
+def pusher(gen: Iterator[bytes], addr: str, ndial: int,
+           linger: int = 60_000
           ) -> Iterator[int]:
     # transform messages sent into sizes sent
     assert ndial >= 0
@@ -36,6 +37,10 @@ def pusher(gen: Iterator[bytes], addr: str, ndial: int
     with ctxt.socket(zmq.PUSH) as socket:
         # Don't queue messages until a receiver connects.
         socket.setsockopt(zmq.IMMEDIATE, 1)
+        # On close, wait up to `linger` ms for queued messages to be taken
+        # by the receiver.  Without this, messages beyond the receiver's
+        # high-water mark are dropped when the process exits.
+        socket.setsockopt(zmq.LINGER, linger)
 
         try:
             if ndial == 0:
