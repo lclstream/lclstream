@@ -350,7 +350,10 @@ def get(config: Annotated[
 
     # stream the response to stdout
     try:
-        pull(dial=url, ndial=16, timing=timing)
+        # Called as a plain function, so every parameter must be explicit:
+        # unset ones would otherwise be typer's OptionInfo defaults.
+        pull(listen=None, dial=url, ndial=ndial, names="%05d.h5",
+             quiet=False, verbose=verbose, timing=timing)
     except Exception:
         kill_transfer(None, None)
         raise
