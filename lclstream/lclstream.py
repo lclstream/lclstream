@@ -32,7 +32,8 @@ app = typer.Typer()
 TimingOpt = Annotated[
     Optional[str],
     typer.Option(help="Write timing records (JSON lines) to this FILE, '-' for stderr, "
-                      "or tcp://HOST:PORT/RUN to send them to benchmarks/scripts/collector.py."),
+                      "or tcp://HOST:PORT/RUN to send them to benchmarks/scripts/collector.py.",
+                 envvar="LCLSTREAM_TIMING"),
 ]
 
 def open_timing(target: Optional[str], src: str) -> Callable[..., None]:
